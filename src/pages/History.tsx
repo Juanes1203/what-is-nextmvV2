@@ -5,7 +5,7 @@ import { useToast } from "@/hooks/use-toast";
 import { History, Loader2, MapPin, Truck, Route, X, Download, ArrowLeft, ZoomIn } from "lucide-react";
 import Layout from "@/components/Layout";
 import { useNavigate } from "react-router-dom";
-import Map from "@/components/Map";
+import RouteMap from "@/components/Map";
 import { supabase } from "@/integrations/supabase/client";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import * as XLSX from "xlsx";
@@ -19,6 +19,7 @@ interface PickupPoint {
   quantity?: number;
   person_id?: string;
   grupo?: string;
+  stop_id?: string;
 }
 
 interface Vehicle {
@@ -52,6 +53,10 @@ const HistoryPage = () => {
   const [selectedRouteIndex, setSelectedRouteIndex] = useState<number | null>(null);
   const [focusLocation, setFocusLocation] = useState<{ lon: number; lat: number } | null>(null);
   const [zoomToRoute, setZoomToRoute] = useState<number | null>(null);
+  const [passengerRouteOverrides, setPassengerRouteOverrides] = useState<Record<string, number>>({});
+  const [passengerStopOverrides, setPassengerStopOverrides] = useState<Record<string, string>>({});
+  const [routeStopOrderOverrides, setRouteStopOrderOverrides] = useState<Record<number, string[]>>({});
+  const [isReoptimizing, setIsReoptimizing] = useState(false);
   const navigate = useNavigate();
   const { toast } = useToast();
 
@@ -84,6 +89,12 @@ const HistoryPage = () => {
     loadRuns();
     loadOptimizationRuns();
   }, []);
+
+  useEffect(() => {
+    setPassengerRouteOverrides({});
+    setPassengerStopOverrides({});
+    setRouteStopOrderOverrides({});
+  }, [selectedOptimizationRunId, selectedRunId]);
 
   // Load optimization runs from Supabase (grouped by optimization_run_id)
   const loadOptimizationRuns = async () => {
@@ -594,6 +605,32 @@ const HistoryPage = () => {
     return uniquePointIds.size > 0 ? uniquePointIds.size : pickupPoints.length;
   }, [routes, pickupPoints.length]);
 
+  const getPersonIdsFromPoint = (point: PickupPoint): string[] => {
+    if (point.person_id) {
+      return point.person_id.split(",").map(id => id.trim()).filter(Boolean);
+    }
+    if (point.name && point.name.includes(",")) {
+      return point.name.split(",").map(id => id.trim()).filter(Boolean);
+    }
+    return [];
+  };
+
+  const getPersonDisplayName = (personId: string): string => {
+    const point = pickupPoints.find(p => {
+      if (!p.person_id) return false;
+      return p.person_id.split(",").map(id => id.trim()).includes(personId);
+    });
+    if (!point) return personId;
+    if (!point.person_id || !point.name) return personId;
+    const ids = point.person_id.split(",").map(id => id.trim()).filter(Boolean);
+    const names = point.name.split(",").map(name => name.trim()).filter(Boolean);
+    const index = ids.indexOf(personId);
+    if (index >= 0 && names[index]) {
+      return names[index];
+    }
+    return point.name || personId;
+  };
+
   // Extract passengers helper
   const extractPassengersFromRoute = (route: any): string[] => {
     const vehicleRoute = route.route_data?.route || [];
@@ -616,13 +653,523 @@ const HistoryPage = () => {
       
       const originalPointId = stopId.split('__person_')[0];
       const point = pickupPoints.find(p => p.id === originalPointId);
-      if (point?.person_id) {
-        const ids = point.person_id.split(',').map(id => id.trim()).filter(id => id);
+      if (point) {
+        const ids = getPersonIdsFromPoint(point);
         ids.forEach(id => personIds.add(id));
       }
     });
     
     return Array.from(personIds);
+  };
+
+  const getRouteLabel = (route: any, routeIndex: number) => {
+    const vehicle = vehicles.find(v => v.id === route.vehicle_id);
+    return vehicle?.name || `Ruta ${routeIndex + 1}`;
+  };
+
+  const passengerOriginalRouteMap = useMemo(() => {
+    const map = new Map<string, number>();
+    routes.forEach((route, routeIndex) => {
+      extractPassengersFromRoute(route).forEach(personId => {
+        if (!map.has(personId)) {
+          map.set(personId, routeIndex);
+        }
+      });
+    });
+    return map;
+  }, [routes, pickupPoints]);
+
+  const getAdjustedPassengersForRoute = (route: any, routeIndex: number): string[] => {
+    const basePassengers = extractPassengersFromRoute(route);
+    if (Object.keys(passengerRouteOverrides).length === 0) {
+      return basePassengers;
+    }
+    const adjusted = new Set(basePassengers);
+    Object.entries(passengerRouteOverrides).forEach(([personId, targetRouteIndex]) => {
+      if (targetRouteIndex === routeIndex) {
+        adjusted.add(personId);
+      } else {
+        adjusted.delete(personId);
+      }
+    });
+    return Array.from(adjusted);
+  };
+
+  const handlePassengerRouteChange = (personId: string, targetRouteIndex: number) => {
+    const originalRouteIndex = passengerOriginalRouteMap.get(personId);
+    setPassengerRouteOverrides(prev => {
+      const next = { ...prev };
+      if (originalRouteIndex !== undefined && targetRouteIndex === originalRouteIndex) {
+        delete next[personId];
+      } else {
+        next[personId] = targetRouteIndex;
+      }
+      return next;
+    });
+    setPassengerStopOverrides(prev => {
+      if (!prev[personId]) return prev;
+      const next = { ...prev };
+      delete next[personId];
+      return next;
+    });
+    const targetRoute = routes[targetRouteIndex];
+    const targetLabel = targetRoute ? getRouteLabel(targetRoute, targetRouteIndex) : `Ruta ${targetRouteIndex + 1}`;
+    const action = originalRouteIndex !== undefined && targetRouteIndex === originalRouteIndex ? "restablecido" : "movido";
+    toast({
+      title: `Pasajero ${action}`,
+      description: `El pasajero ${personId} ahora está en ${targetLabel}.`
+    });
+  };
+
+  const applyPassengerStopOverrides = (points: PickupPoint[]) => {
+    const pointMap = new Map<string, PickupPoint>();
+    const pointToPersons = new Map<string, Set<string>>();
+    const personToPoint = new Map<string, string>();
+
+    points.forEach(point => {
+      pointMap.set(point.id, point);
+      const ids = getPersonIdsFromPoint(point);
+      pointToPersons.set(point.id, new Set(ids));
+      ids.forEach(id => {
+        if (!personToPoint.has(id)) {
+          personToPoint.set(id, point.id);
+        }
+      });
+    });
+
+    Object.entries(passengerStopOverrides).forEach(([personId, targetPointId]) => {
+      const originalPointId = personToPoint.get(personId);
+      if (originalPointId && pointToPersons.has(originalPointId)) {
+        pointToPersons.get(originalPointId)!.delete(personId);
+      }
+      if (pointToPersons.has(targetPointId)) {
+        pointToPersons.get(targetPointId)!.add(personId);
+      }
+      personToPoint.set(personId, targetPointId);
+    });
+
+    return points.map(point => {
+      const persons = pointToPersons.get(point.id) || new Set<string>();
+      const personList = Array.from(persons);
+      const updatedQuantity = personList.length > 0
+        ? personList.length
+        : (point.quantity ?? 1);
+      return {
+        ...point,
+        person_id: personList.length > 0 ? personList.join(",") : undefined,
+        quantity: updatedQuantity,
+      };
+    });
+  };
+
+  const handlePassengerDrop = (personId: string, stopId: string, targetRouteIndex: number) => {
+    const passengerStopId = personToPointId.get(personId) || stopId;
+    setPassengerStopOverrides(prev => ({
+      ...prev,
+      [personId]: passengerStopId,
+    }));
+    setPassengerRouteOverrides(prev => ({
+      ...prev,
+      [personId]: targetRouteIndex,
+    }));
+
+    const baseOrder = routeStopOrderOverrides[targetRouteIndex]
+      ? [...routeStopOrderOverrides[targetRouteIndex]]
+      : getBaseStopIdsForRoute(routes[targetRouteIndex]);
+    const hasPassengerStop = baseOrder.includes(passengerStopId);
+    if (!hasPassengerStop) {
+      const withoutTarget = baseOrder.filter(id => id !== passengerStopId);
+      const insertIndex = stopId ? withoutTarget.indexOf(stopId) + 1 : 0;
+      const finalIndex = insertIndex < 0 ? withoutTarget.length : insertIndex;
+      withoutTarget.splice(finalIndex, 0, passengerStopId);
+      setRouteStopOrderOverrides(prev => ({
+        ...prev,
+        [targetRouteIndex]: withoutTarget,
+      }));
+      applyRecalculatedRoutePath(targetRouteIndex, withoutTarget);
+    } else {
+      applyRecalculatedRoutePath(targetRouteIndex);
+    }
+
+    const targetRoute = routes[targetRouteIndex];
+    const targetLabel = targetRoute ? getRouteLabel(targetRoute, targetRouteIndex) : `Ruta ${targetRouteIndex + 1}`;
+    toast({
+      title: "Pasajero asignado",
+      description: `El pasajero ${personId} ahora está asignado a ${targetLabel}.`
+    });
+  };
+
+  const personToPointId = useMemo(() => {
+    const map = new Map<string, string>();
+    pickupPoints.forEach(point => {
+      const ids = getPersonIdsFromPoint(point);
+      ids.forEach(id => {
+        if (!map.has(id)) {
+          map.set(id, point.id);
+        }
+      });
+    });
+    return map;
+  }, [pickupPoints]);
+
+  const getBaseStopIdsForRoute = (route: any) => {
+    const vehicleRoute = route?.route_data?.route || [];
+    const stopIds: string[] = [];
+    vehicleRoute.forEach((routeStop: any) => {
+      const stopId = routeStop.stop?.id;
+      if (!stopId || stopId.includes("-start") || stopId.includes("-end")) return;
+      const originalPointId = stopId.split("__person_")[0];
+      if (!stopIds.includes(originalPointId)) {
+        stopIds.push(originalPointId);
+      }
+    });
+    return stopIds;
+  };
+
+  const handlePassengerInsertAfter = (personId: string, afterStopId: string | null, targetRouteIndex: number) => {
+    const targetPointId = personToPointId.get(personId);
+    if (!targetPointId) {
+      toast({
+        title: "Error",
+        description: `No se encontró la parada del pasajero ${personId}`,
+        variant: "destructive",
+      });
+      return;
+    }
+
+    setPassengerRouteOverrides(prev => ({
+      ...prev,
+      [personId]: targetRouteIndex,
+    }));
+    setPassengerStopOverrides(prev => ({
+      ...prev,
+      [personId]: targetPointId,
+    }));
+
+    const baseOrder = routeStopOrderOverrides[targetRouteIndex]
+      ? [...routeStopOrderOverrides[targetRouteIndex]]
+      : getBaseStopIdsForRoute(routes[targetRouteIndex]);
+    const withoutTarget = baseOrder.filter(id => id !== targetPointId);
+    const insertIndex = afterStopId ? withoutTarget.indexOf(afterStopId) + 1 : 0;
+    const finalIndex = insertIndex < 0 ? withoutTarget.length : insertIndex;
+    withoutTarget.splice(finalIndex, 0, targetPointId);
+    setRouteStopOrderOverrides(prev => ({
+      ...prev,
+      [targetRouteIndex]: withoutTarget,
+    }));
+    applyRecalculatedRoutePath(targetRouteIndex, withoutTarget);
+
+    toast({
+      title: "Parada insertada",
+      description: `El pasajero ${personId} fue insertado en la ruta.`,
+    });
+  };
+
+  const getOrderedStopIdsForRoute = (routeIndex: number, route: any, override?: string[]) => {
+    const effectiveOverride = override && override.length > 0
+      ? override
+      : routeStopOrderOverrides[routeIndex];
+    if (effectiveOverride && effectiveOverride.length > 0) {
+      const base = getBaseStopIdsForRoute(route);
+      const remaining = base.filter(id => !effectiveOverride.includes(id));
+      return [...effectiveOverride, ...remaining];
+    }
+    return getBaseStopIdsForRoute(route);
+  };
+
+  const applyRecalculatedRoutePath = (routeIndex: number, orderOverride?: string[]) => {
+    if (routeIndex === null || !routes[routeIndex]) {
+      toast({
+        title: "Error",
+        description: "Selecciona una ruta para recalcular",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const selectedRoute = routes[routeIndex];
+    const vehicleRoute = selectedRoute.route_data?.route || [];
+    const startStop = vehicleRoute.find((routeStop: any) => routeStop.stop?.id?.includes("-start"));
+    const endStop = vehicleRoute.find((routeStop: any) => routeStop.stop?.id?.includes("-end"));
+    const orderedStopIds = getOrderedStopIdsForRoute(routeIndex, selectedRoute, orderOverride);
+
+    const rebuiltStops = orderedStopIds.map((stopId, index) => {
+      const point = pickupPoints.find(p => p.id === stopId || p.stop_id === stopId);
+      const stopIdValue = point?.stop_id || point?.id || stopId || `stop-${index}`;
+      const lon = point ? Number(point.longitude) : undefined;
+      const lat = point ? Number(point.latitude) : undefined;
+      return {
+        stop: {
+          id: stopIdValue,
+          location: lon !== undefined && lat !== undefined ? { lon, lat } : undefined,
+        },
+      };
+    }).filter((routeStop: any) => routeStop.stop?.location?.lon && routeStop.stop?.location?.lat);
+
+    const nextRouteStops = [
+      ...(startStop ? [startStop] : []),
+      ...rebuiltStops,
+      ...(endStop ? [endStop] : []),
+    ];
+
+    const nextRoutes = routes.map((route, index) => {
+      if (index !== routeIndex) return route;
+      return {
+        ...route,
+        route_data: {
+          ...route.route_data,
+          route: nextRouteStops,
+        },
+      };
+    });
+
+    setRoutes(nextRoutes);
+  };
+
+  const handleRecalculateRoutePath = () => {
+    if (selectedRouteIndex === null || !routes[selectedRouteIndex]) {
+      toast({
+        title: "Error",
+        description: "Selecciona una ruta para recalcular",
+        variant: "destructive",
+      });
+      return;
+    }
+    applyRecalculatedRoutePath(selectedRouteIndex);
+    toast({
+      title: "Ruta recalculada",
+      description: "Se actualizó el trazado con el nuevo orden",
+    });
+  };
+
+  const handleReoptimizeSelectedRoute = async () => {
+    if (selectedRouteIndex === null || !routes[selectedRouteIndex]) {
+      toast({
+        title: "Error",
+        description: "Selecciona una ruta para reoptimizar",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const selectedRoute = routes[selectedRouteIndex];
+    const vehicleRoute = selectedRoute.route_data?.route || [];
+    const routeStopIds = new Set<string>();
+    vehicleRoute.forEach((routeStop: any) => {
+      const stopId = routeStop.stop?.id;
+      if (!stopId || stopId.includes("-start") || stopId.includes("-end")) return;
+      const originalPointId = stopId.split("__person_")[0];
+      routeStopIds.add(originalPointId);
+      routeStopIds.add(stopId);
+    });
+      Object.values(passengerStopOverrides).forEach(stopId => {
+        routeStopIds.add(String(stopId));
+      });
+
+    const updatedPoints = applyPassengerStopOverrides(pickupPoints);
+    const pointsForRoute = updatedPoints.filter(point => {
+      return routeStopIds.has(point.id) || (point.stop_id && routeStopIds.has(point.stop_id));
+    });
+
+    if (pointsForRoute.length === 0) {
+      toast({
+        title: "Error",
+        description: "No se encontraron paradas válidas para esta ruta",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const assignedPassengerIds = new Set<string>();
+    pointsForRoute.forEach(point => {
+      if (point.person_id) {
+        point.person_id.split(",").map(id => id.trim()).filter(Boolean).forEach(id => assignedPassengerIds.add(id));
+      }
+    });
+    const passengersInRoute = getAdjustedPassengersForRoute(selectedRoute, selectedRouteIndex);
+    const missingPassengers = passengersInRoute.filter(personId => !assignedPassengerIds.has(personId));
+    if (missingPassengers.length > 0) {
+      toast({
+        title: "Faltan asignaciones",
+        description: "Asigna los pasajeros sin parada antes de reoptimizar",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    try {
+      setIsReoptimizing(true);
+      const vehicle = vehicles.find(v => v.id === selectedRoute.vehicle_id);
+      const firstPoint = pointsForRoute[0];
+
+      let startLocation: { lon: number; lat: number } | null = null;
+      let parsedStartLocation = vehicle?.start_location;
+      if (parsedStartLocation && typeof parsedStartLocation === "string") {
+        try {
+          parsedStartLocation = JSON.parse(parsedStartLocation);
+        } catch (e) {
+          console.warn("Error parsing start_location:", e);
+        }
+      }
+      if (parsedStartLocation && parsedStartLocation.lon !== undefined && parsedStartLocation.lat !== undefined) {
+        startLocation = {
+          lon: Number(parsedStartLocation.lon),
+          lat: Number(parsedStartLocation.lat),
+        };
+      } else if (firstPoint) {
+        startLocation = {
+          lon: Number(firstPoint.longitude),
+          lat: Number(firstPoint.latitude),
+        };
+      }
+
+      if (!startLocation) {
+        throw new Error("No se pudo determinar la ubicación de inicio del vehículo");
+      }
+
+      const stopsPayload = pointsForRoute.map((point, index) => {
+        const lon = Number(parseFloat(String(point.longitude)));
+        const lat = Number(parseFloat(String(point.latitude)));
+        const personIds = point.person_id
+          ? point.person_id.split(",").map(id => id.trim()).filter(Boolean)
+          : [];
+        const baseStopId = String(point.stop_id || point.id || `stop-${index}`);
+        const stopId = personIds.length > 0 ? `${baseStopId}__person_${personIds[0]}` : baseStopId;
+        const quantity = personIds.length > 0 ? personIds.length : (point.quantity ?? 1);
+
+        return {
+          id: stopId,
+          location: {
+            lon,
+            lat,
+          },
+          quantity: -Math.abs(Number(quantity)),
+        };
+      });
+
+      const capacity = Number(vehicle?.capacity ?? 50);
+      const maxDistanceKm = Number(vehicle?.max_distance ?? 100);
+      const maxDistance = maxDistanceKm * 1000;
+
+      const nextmvPayload = {
+        input: {
+          defaults: {
+            vehicles: {
+              speed: Number(10),
+              capacity: Number(50),
+              max_distance: Number(100000),
+              start_time: "2025-01-01T06:00:00Z",
+              end_time: "2025-01-01T22:00:00Z",
+            },
+          },
+          stops: stopsPayload,
+          vehicles: [
+            {
+              id: String(vehicle?.id || selectedRoute.route_data?.id || `vehicle-${selectedRouteIndex}`),
+              start_location: startLocation,
+              capacity: Number.isFinite(capacity) ? Number(capacity) : 50,
+              max_distance: Number.isFinite(maxDistance) ? Number(maxDistance) : 100000,
+              speed: Number(10),
+            },
+          ],
+        },
+        options: {
+          "solve.duration": "10s",
+        },
+      };
+
+      const nextmvPath = "/v1/applications/workspace-dgxjzzgctd/runs";
+      const { data, error: invokeError } = await supabase.functions.invoke("nextmv-proxy", {
+        body: {
+          path: nextmvPath,
+          method: "POST",
+          body: nextmvPayload,
+        },
+        headers: {
+          "Authorization": `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+          "apikey": import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "",
+        },
+      });
+
+      if (invokeError) {
+        throw new Error(`Error al iniciar reoptimización: ${invokeError.message}`);
+      }
+
+      const runId = data?.id || data?.run_id;
+      if (!runId) {
+        throw new Error("No se recibió un ID de ejecución");
+      }
+
+      const pollRunData = async (attempts: number) => {
+        for (let i = 0; i < attempts; i++) {
+          const { data: runData, error: runError } = await supabase.functions.invoke("nextmv-proxy", {
+            body: {
+              path: `${nextmvPath}/${runId}`,
+              method: "GET",
+            },
+            headers: {
+              "Authorization": `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+              "apikey": import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "",
+            },
+          });
+          if (runError) {
+            console.warn("Error polling run:", runError);
+          } else {
+            const status = runData?.metadata?.status || runData?.status;
+            if (status === "succeeded" || runData?.output?.solutions?.length) {
+              return runData;
+            }
+          }
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        return null;
+      };
+
+      const runData = await pollRunData(5);
+      if (!runData) {
+        toast({
+          title: "Reoptimización iniciada",
+          description: `Ejecución ${runId} en progreso. Puedes revisarla en ejecuciones.`,
+        });
+        return;
+      }
+
+      const solutions = runData.output?.solutions || runData.solutions;
+      if (!solutions || solutions.length === 0) {
+        throw new Error("La ejecución no tiene soluciones disponibles");
+      }
+
+      const solution = solutions[0];
+      const newRoutes = (solution.vehicles || []).map((vehicleData: any) => ({
+        vehicle_id: vehicleData.id || vehicle?.id || null,
+        route_data: vehicleData,
+        total_distance: vehicleData.route_travel_distance || 0,
+        total_duration: vehicleData.route_travel_duration || vehicleData.route_duration || 0,
+        grupo: selectedRoute.grupo || null,
+        nextmv_run_ids: [runId],
+      }));
+
+      setSelectedRunId(runId);
+      setSelectedOptimizationRunId(null);
+      setSelectedRunData(runData);
+      setRoutes(newRoutes);
+      setVisibleRoutes(new Set(newRoutes.map((_, index) => index)));
+      setSelectedRouteIndex(0);
+
+      toast({
+        title: "Reoptimización completa",
+        description: "La ruta fue reoptimizada con los pasajeros actuales",
+      });
+    } catch (error) {
+      console.error("Error reoptimizando ruta:", error);
+      toast({
+        title: "Error",
+        description: error instanceof Error ? error.message : "No se pudo reoptimizar la ruta",
+        variant: "destructive",
+      });
+    } finally {
+      setIsReoptimizing(false);
+    }
   };
 
   // Export functions (simplified versions)
@@ -1029,7 +1576,7 @@ const HistoryPage = () => {
                               const stopId = routeStop.stop?.id;
                               return stopId && !stopId.includes("-start") && !stopId.includes("-end");
                             }).length;
-                            const passengers = extractPassengersFromRoute(route);
+                            const passengers = getAdjustedPassengersForRoute(route, index);
                             const passengerCount = passengers.length;
                             // Get vehicle capacity
                             const vehicle = vehicles.find(v => v.id === route.vehicle_id);
@@ -1120,20 +1667,21 @@ const HistoryPage = () => {
                               const stopId = routeStop.stop?.id;
                               const isStartPoint = stopId?.includes("-start");
                               
+                              const originalPointId = extractOriginalPointId(stopId);
+
                               // NEW APPROACH: Find pickup_point by stop_id from database
                               // This is more reliable than extracting from encoded stop IDs
                               let point = pickupPoints.find(p => p.stop_id === stopId);
                               
                               // Fallback: if not found by stop_id, try original point ID extraction
                               if (!point) {
-                              const originalPointId = extractOriginalPointId(stopId);
                                 point = pickupPoints.find(p => p.id === originalPointId);
                               }
                               
                               // Extract person IDs from the pickup_point (primary source)
                               const personIds = new Set<string>();
-                              if (!isStartPoint && point?.person_id) {
-                                const ids = point.person_id.split(',').map(id => id.trim()).filter(id => id);
+                              if (!isStartPoint && point) {
+                                const ids = getPersonIdsFromPoint(point);
                                 ids.forEach(id => personIds.add(id));
                               }
                               
@@ -1186,7 +1734,7 @@ const HistoryPage = () => {
                             return stopId && !stopId.includes("-start") && !stopId.includes("-end");
                           }).length;
                           
-                          const passengers = extractPassengersFromRoute(selectedRoute);
+                          const passengers = getAdjustedPassengersForRoute(selectedRoute, selectedRouteIndex);
                           const passengerCount = passengers.length;
                           // Get vehicle capacity
                           const vehicle = vehicles.find(v => v.id === selectedRoute.vehicle_id);
@@ -1200,6 +1748,112 @@ const HistoryPage = () => {
                           const durationMin = totalDuration > 60 ? (totalDuration / 60).toFixed(1) : totalDuration.toFixed(0);
                           const durationUnit = totalDuration > 60 ? "min" : "seg";
                           
+                          const stopPersonIdMap = new Map<string, Set<string>>();
+                          const stopById = new Map<string, any>();
+                          const startStop = stopsWithDetails.find(stop => stop.isStartPoint);
+                          stopsWithDetails.forEach(stop => {
+                            if (stop.isStartPoint) return;
+                            stopById.set(String(stop.stopId), stop);
+                            const baseIds = stop.personIds.filter(personId => {
+                              const overrideStopId = passengerStopOverrides[personId];
+                              return !overrideStopId || overrideStopId === stop.stopId;
+                            });
+                            const overrideIds = Object.entries(passengerStopOverrides)
+                              .filter(([, stopId]) => stopId === stop.stopId)
+                              .map(([personId]) => personId);
+                            stopPersonIdMap.set(String(stop.stopId), new Set([...baseIds, ...overrideIds]));
+                          });
+                          
+                          Object.values(passengerStopOverrides).forEach(stopId => {
+                            const normalizedStopId = String(stopId);
+                            if (stopById.has(normalizedStopId)) return;
+                            const point = pickupPoints.find(p => p.id === normalizedStopId);
+                            if (!point) return;
+                            const personIds = getPersonIdsFromPoint(point);
+                            stopById.set(normalizedStopId, {
+                              stopIndex: Number.MAX_SAFE_INTEGER,
+                              isStartPoint: false,
+                              stopId: normalizedStopId,
+                              pointName: point.name || "Parada",
+                              personIds,
+                              location: { lon: point.longitude, lat: point.latitude },
+                            });
+                            stopPersonIdMap.set(normalizedStopId, new Set(personIds));
+                          });
+                          
+                          const stopOrderOverride = routeStopOrderOverrides[selectedRouteIndex] || [];
+                          const stopOrderIndex = new Map<string, number>();
+                          stopOrderOverride.forEach((stopId, index) => {
+                            stopOrderIndex.set(String(stopId), index);
+                          });
+                          
+                          const orderedStops = Array.from(stopById.values()).sort((a, b) => {
+                            if (a.isStartPoint) return -1;
+                            if (b.isStartPoint) return 1;
+                            const indexA = stopOrderIndex.has(String(a.stopId)) ? stopOrderIndex.get(String(a.stopId))! : null;
+                            const indexB = stopOrderIndex.has(String(b.stopId)) ? stopOrderIndex.get(String(b.stopId))! : null;
+                            if (indexA !== null && indexB !== null) return indexA - indexB;
+                            if (indexA !== null) return -1;
+                            if (indexB !== null) return 1;
+                            return (a.stopIndex || 0) - (b.stopIndex || 0);
+                          });
+                          const orderedStopsWithStart = startStop ? [startStop, ...orderedStops] : orderedStops;
+                          const displayStopIndexMap = new Map<string, number>();
+                          let displayIndex = 1;
+                          orderedStopsWithStart.forEach(stop => {
+                            if (stop.isStartPoint) return;
+                            displayStopIndexMap.set(String(stop.stopId), displayIndex);
+                            displayIndex += 1;
+                          });
+                          
+                          const passengersFromStops = new Set<string>();
+                          stopPersonIdMap.forEach(personIds => {
+                            personIds.forEach(personId => passengersFromStops.add(personId));
+                          });
+                          const movedPassengers = passengers.filter(personId => !passengersFromStops.has(personId));
+                          
+                          const renderPassengerChip = (
+                            personId: string,
+                            keySuffix: string,
+                            draggable = true,
+                            showName = false
+                          ) => {
+                            const assignedRouteIndex = passengerRouteOverrides[personId]
+                              ?? passengerOriginalRouteMap.get(personId)
+                              ?? selectedRouteIndex;
+
+                            return (
+                              <div
+                                key={`${personId}-${keySuffix}`}
+                                className="flex flex-col items-start gap-1 rounded-md border bg-background p-2 text-xs shadow-sm cursor-grab active:cursor-grabbing"
+                                draggable={draggable}
+                                onDragStart={(event) => {
+                                  if (!draggable) return;
+                                  event.dataTransfer.setData("text/plain", personId);
+                                  event.dataTransfer.effectAllowed = "move";
+                                }}
+                              >
+                                <span className="text-xs px-2 py-0.5 bg-primary/10 text-primary rounded">
+                                  {showName ? getPersonDisplayName(personId) : personId}
+                                </span>
+                                <select
+                                  className="h-6 w-40 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                                  value={String(assignedRouteIndex)}
+                                  onChange={(event) => {
+                                    handlePassengerRouteChange(personId, Number(event.target.value));
+                                  }}
+                                  onClick={(event) => event.stopPropagation()}
+                                >
+                                  {routes.map((route, routeIndex) => (
+                                    <option key={`${personId}-route-${routeIndex}`} value={String(routeIndex)}>
+                                      {getRouteLabel(route, routeIndex)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            );
+                          };
+
                           return (
                             <div className="space-y-3 h-full overflow-y-auto px-3 pb-3">
                               {/* Route Summary Card */}
@@ -1228,7 +1882,7 @@ const HistoryPage = () => {
                                   </div>
                                 </div>
                               </div>
-                              
+
                               <div className="flex items-center justify-between gap-2 pb-2 border-b">
                                 <div className="flex items-center gap-2">
                                   <div
@@ -1237,6 +1891,23 @@ const HistoryPage = () => {
                                   />
                                   <p className="font-semibold text-sm">Detalles de Paradas</p>
                                 </div>
+                                <div className="flex items-center gap-2">
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 text-xs"
+                                    onClick={handleReoptimizeSelectedRoute}
+                                    disabled={isReoptimizing}
+                                  >
+                                    {isReoptimizing ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                                        Reoptimizando...
+                                      </>
+                                    ) : (
+                                      "Reoptimizar ruta"
+                                    )}
+                                  </Button>
                                 <Button
                                   variant="outline"
                                   size="sm"
@@ -1249,56 +1920,110 @@ const HistoryPage = () => {
                                   <ZoomIn className="w-3 h-3 mr-1" />
                                   Ver ruta completa
                                 </Button>
+                                </div>
                               </div>
                               <div className="space-y-2">
-                                {stopsWithDetails.map((stop, idx) => (
-                                  <div 
-                                    key={idx} 
-                                    className="p-2 rounded-lg border bg-muted/50 cursor-pointer hover:bg-muted transition-colors"
-                                    onClick={() => {
-                                      if (stop.location?.lon && stop.location?.lat) {
-                                        setFocusLocation({
-                                          lon: Number(stop.location.lon),
-                                          lat: Number(stop.location.lat)
-                                        });
-                                        setTimeout(() => setFocusLocation(null), 1100);
-                                      }
-                                    }}
-                                  >
-                                    <div className="flex items-start gap-2 mb-1">
+                                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+                                  Pasajeros con parada
+                                </p>
+                                {orderedStopsWithStart.map((stop, idx) => {
+                                  const assignedPersonIds: string[] = stop.isStartPoint
+                                    ? []
+                                    : Array.from(
+                                        stopPersonIdMap.get(String(stop.stopId)) ||
+                                        new Set<string>((stop.personIds || []) as string[])
+                                      );
+                                  const visiblePersonIds = assignedPersonIds.filter(personId => {
+                                    const assignedRouteIndex = passengerRouteOverrides[personId]
+                                      ?? passengerOriginalRouteMap.get(personId);
+                                    return assignedRouteIndex === undefined || assignedRouteIndex === selectedRouteIndex;
+                                  });
+
+                                  return (
+                                    <div key={idx} className="space-y-2">
                                       <div 
-                                        className="w-6 h-6 rounded-full text-white flex items-center justify-center flex-shrink-0 text-xs font-semibold"
-                                        style={{ backgroundColor: color }}
+                                        className="p-2 rounded-lg border bg-muted/50 cursor-pointer hover:bg-muted transition-colors"
+                                        onClick={() => {
+                                          if (stop.location?.lon && stop.location?.lat) {
+                                            setFocusLocation({
+                                              lon: Number(stop.location.lon),
+                                              lat: Number(stop.location.lat)
+                                            });
+                                            setTimeout(() => setFocusLocation(null), 1100);
+                                          }
+                                        }}
+                                        onDragOver={(event) => {
+                                          if (!stop.isStartPoint) {
+                                            event.preventDefault();
+                                          }
+                                        }}
+                                        onDrop={(event) => {
+                                          if (stop.isStartPoint) return;
+                                          event.preventDefault();
+                                          const personId = event.dataTransfer.getData("text/plain");
+                                          if (personId) {
+                                            handlePassengerDrop(personId, stop.stopId, selectedRouteIndex);
+                                          }
+                                        }}
                                       >
-                                        {stop.isStartPoint ? "S" : stop.stopIndex}
-                                      </div>
-                                      <div className="flex-1 min-w-0">
-                                        <p className="font-medium text-sm">
-                                          {stop.pointName}
-                                        </p>
-                                      </div>
-                                    </div>
-                                    {stop.isStartPoint ? (
-                                      <p className="text-xs text-muted-foreground italic ml-8">Punto de inicio - Sin pasajeros</p>
-                                    ) : stop.personIds.length > 0 ? (
-                                      <div className="mt-1 ml-8">
-                                        <p className="text-xs text-muted-foreground mb-1">Pasajeros:</p>
-                                        <div className="flex flex-wrap gap-1">
-                                          {stop.personIds.map((personId, pIdx) => (
-                                            <span
-                                              key={pIdx}
-                                              className="text-xs px-2 py-0.5 bg-primary/10 text-primary rounded"
-                                            >
-                                              {personId}
-                                            </span>
-                                          ))}
+                                        <div className="flex items-start gap-2 mb-1">
+                                          <div 
+                                            className="w-6 h-6 rounded-full text-white flex items-center justify-center flex-shrink-0 text-xs font-semibold"
+                                            style={{ backgroundColor: color }}
+                                          >
+                                            {stop.isStartPoint ? "S" : (displayStopIndexMap.get(String(stop.stopId)) ?? stop.stopIndex)}
+                                          </div>
+                                          <div className="flex-1 min-w-0">
+                                            <p className="font-medium text-sm">
+                                              {stop.pointName}
+                                            </p>
+                                          </div>
                                         </div>
+                                        {stop.isStartPoint ? (
+                                          <p className="text-xs text-muted-foreground italic ml-8">Punto de inicio - Sin pasajeros</p>
+                                        ) : visiblePersonIds.length > 0 ? (
+                                          <div className="mt-1 ml-8">
+                                            <p className="text-xs text-muted-foreground mb-1">Pasajeros:</p>
+                                            <div className="flex flex-wrap gap-2">
+                                              {visiblePersonIds.map((personId, pIdx) => (
+                                                renderPassengerChip(String(personId), `${idx}-${pIdx}`, true, false)
+                                              ))}
+                                            </div>
+                                          </div>
+                                        ) : (
+                                          <p className="text-xs text-muted-foreground italic ml-8">Sin pasajeros asignados</p>
+                                        )}
                                       </div>
-                                    ) : (
-                                      <p className="text-xs text-muted-foreground italic ml-8">Sin pasajeros asignados</p>
-                                    )}
-                                  </div>
-                                ))}
+                                      {!stop.isStartPoint && (
+                                        <div
+                                          className="h-6 rounded-md border border-dashed border-muted-foreground/30 bg-muted/20 text-[10px] text-muted-foreground flex items-center justify-center"
+                                          onDragOver={(event) => event.preventDefault()}
+                                          onDrop={(event) => {
+                                            event.preventDefault();
+                                            const personId = event.dataTransfer.getData("text/plain");
+                                            if (personId) {
+                                              handlePassengerInsertAfter(personId, String(stop.stopId), selectedRouteIndex);
+                                            }
+                                          }}
+                                        >
+                                          Soltar aquí para insertar después
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                                {movedPassengers.length > 0 && (
+                                  <>
+                                    <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide pt-2">
+                                      Pasajeros sin parada
+                                    </p>
+                                    <div className="grid gap-2 sm:grid-cols-2">
+                                      {movedPassengers.map((personId, pIdx) => (
+                                        renderPassengerChip(String(personId), `moved-${pIdx}`, true, true)
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
                               </div>
                             </div>
                           );
@@ -1315,11 +2040,12 @@ const HistoryPage = () => {
           <div className="relative min-w-0 flex-1">
             <Card className="h-[calc(100vh-240px)] w-full">
               <CardContent className="p-0 h-full w-full">
-                <Map 
+                <RouteMap 
                   pickupPoints={pickupPoints} 
                   routes={routes} 
                   vehicles={vehicles}
                   visibleRoutes={visibleRoutes}
+                  routeStopOrderOverrides={routeStopOrderOverrides}
                   onRouteVisibilityChange={(routeIndex, visible) => {
                     setVisibleRoutes(prev => {
                       const newSet = new Set(prev);

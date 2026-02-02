@@ -10,6 +10,7 @@ interface PickupPoint {
   quantity?: number;
   person_id?: string;
   grupo?: string;
+  stop_id?: string;
 }
 
 interface Vehicle {
@@ -42,11 +43,12 @@ interface MapProps {
   selectedRouteIndex?: number | null; // Index of the selected route to zoom to and highlight
   focusLocation?: { lon: number; lat: number } | null; // Specific location to zoom to
   zoomToRoute?: number | null; // Trigger to zoom to a specific route
+  routeStopOrderOverrides?: Record<number, string[]>;
 }
 
 const MAPBOX_TOKEN = "pk.eyJ1Ijoicm9kcmlnb2l2YW5mIiwiYSI6ImNtaHhoOHk4azAxNjcyanExb2E2dHl6OTMifQ.VO6hcKB-pIDvb8ZFFpLdfw";
 
-const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibilityChange, onMapClick, clickMode = false, focusedPoint, vehicleLocationMode, vehicleStartLocation, vehicleEndLocation, selectedRouteIndex, focusLocation, zoomToRoute }: MapProps) => {
+const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibilityChange, onMapClick, clickMode = false, focusedPoint, vehicleLocationMode, vehicleStartLocation, vehicleEndLocation, selectedRouteIndex, focusLocation, zoomToRoute, routeStopOrderOverrides }: MapProps) => {
   const mapContainer = useRef<HTMLDivElement>(null);
   const map = useRef<mapboxgl.Map | null>(null);
   const markersRef = useRef<mapboxgl.Marker[]>([]);
@@ -100,6 +102,9 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
 
   useEffect(() => {
     if (!map.current || !mapLoaded) return;
+    if (typeof map.current.getContainer !== "function" || !map.current.getContainer()) return;
+    let cancelled = false;
+    const isMapActive = () => !cancelled && map.current && map.current.getContainer();
 
     // Remove existing markers properly
     markersRef.current.forEach((marker) => {
@@ -174,25 +179,40 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
     // Build a map of stop IDs to their order in the selected route (if a route is selected)
     const selectedRouteStopOrderMap: Record<string, number> = {};
     
+    const getOrderedStopIds = (routeIndex: number, vehicleRoute: any[]) => {
+      const overrideIds = routeStopOrderOverrides?.[routeIndex] || [];
+      const baseIds: string[] = [];
+      vehicleRoute.forEach((routeStop: any) => {
+        const stopId = routeStop.stop?.id;
+        if (!stopId || stopId.includes("-start") || stopId.includes("-end")) return;
+        const originalPointId = extractOriginalPointId(stopId);
+        if (!baseIds.includes(originalPointId)) {
+          baseIds.push(originalPointId);
+        }
+      });
+      const remainingIds = baseIds.filter(id => !overrideIds.includes(id));
+      return overrideIds.length > 0 ? [...overrideIds, ...remainingIds] : baseIds;
+    };
+
     // If a route is selected, calculate stop order specifically for that route
     if (selectedRouteIndex !== null && selectedRouteIndex !== undefined && routes[selectedRouteIndex]) {
       const selectedRoute = routes[selectedRouteIndex];
       const vehicleRoute = selectedRoute.route_data?.route || [];
       let orderNumber = 1; // Start counting from 1 for actual stops (after start point)
+      const orderedStopIds = getOrderedStopIds(selectedRouteIndex, vehicleRoute);
       
       vehicleRoute.forEach((routeStop: any) => {
         const stopId = routeStop.stop?.id;
-        if (!stopId || stopId.includes("-end")) return; // Skip end points
-        
+        if (!stopId || stopId.includes("-end")) return;
         const isStartPoint = stopId.includes("-start");
         const originalPointId = extractOriginalPointId(stopId);
-        
         if (isStartPoint) {
           selectedRouteStopOrderMap[originalPointId] = 0;
-        } else {
-          selectedRouteStopOrderMap[originalPointId] = orderNumber;
-          orderNumber++;
         }
+      });
+      orderedStopIds.forEach((stopId) => {
+        selectedRouteStopOrderMap[stopId] = orderNumber;
+        orderNumber++;
       });
     }
     
@@ -200,6 +220,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
       routes.forEach((route: any, routeIndex: number) => {
         const vehicleRoute = route.route_data?.route || [];
         let orderNumber = 1; // Start counting from 1 for actual stops (after start point)
+        const orderedStopIds = getOrderedStopIds(routeIndex, vehicleRoute);
         
         vehicleRoute.forEach((routeStop: any) => {
           const stopId = routeStop.stop?.id;
@@ -221,7 +242,6 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
             if (!(originalPointId in stopOrderMap) || stopOrderMap[originalPointId] > orderNumber) {
               stopOrderMap[originalPointId] = orderNumber;
             }
-            orderNumber++; // Increment for next stop
           }
           
           // Map stop ID to route index (use first route found if stop appears in multiple routes) - for coloring
@@ -234,11 +254,18 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
           }
           stopToAllRouteIndicesMap[originalPointId].add(routeIndex);
         });
+        
+        orderedStopIds.forEach((stopId) => {
+          if (!(stopId in stopOrderMap) || stopOrderMap[stopId] > orderNumber) {
+            stopOrderMap[stopId] = orderNumber;
+          }
+          orderNumber++;
+        });
       });
     }
 
     // Add vehicle start location marker
-    if (vehicleStartLocation) {
+    if (vehicleStartLocation && isMapActive()) {
       const startEl = document.createElement("div");
       startEl.className = "w-12 h-12 bg-green-500 rounded-full border-4 border-white shadow-lg flex items-center justify-center text-white font-bold text-xs";
       startEl.textContent = "S";
@@ -258,7 +285,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
     }
 
     // Add vehicle end location marker
-    if (vehicleEndLocation) {
+    if (vehicleEndLocation && isMapActive()) {
       const endEl = document.createElement("div");
       endEl.className = "w-12 h-12 bg-red-500 rounded-full border-4 border-white shadow-lg flex items-center justify-center text-white font-bold text-xs";
       endEl.textContent = "E";
@@ -279,7 +306,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
 
     // Add markers for each vehicle
     // This ensures vehicles are visible on the map even when page is reloaded
-    if (vehicles && vehicles.length > 0) {
+    if (vehicles && vehicles.length > 0 && isMapActive()) {
       vehicles.forEach((vehicle, index) => {
         // Determine vehicle location: use start_location if available, otherwise use first pickup point
         let vehicleLocation: { lon: number; lat: number } | null = null;
@@ -300,7 +327,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
           locationSource = "primer punto de recogida";
         }
         
-        if (vehicleLocation) {
+        if (vehicleLocation && isMapActive()) {
           // Always show vehicle marker - don't skip if it matches vehicleStartLocation
           // The green "S" marker is for editing, the blue marker is for visualization
           const displayName =
@@ -364,11 +391,23 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
             allPointsToShow.add(originalPointId);
           }
         });
+        const overrideIds = routeStopOrderOverrides?.[routeIndex] || [];
+        overrideIds.forEach(stopId => {
+          allPointsToShow.add(stopId);
+          if (!(stopId in stopToRouteIndexMap)) {
+            stopToRouteIndexMap[stopId] = routeIndex;
+          }
+          if (!stopToAllRouteIndicesMap[stopId]) {
+            stopToAllRouteIndicesMap[stopId] = new Set();
+          }
+          stopToAllRouteIndicesMap[stopId].add(routeIndex);
+        });
       });
     }
     
     // Now create markers for all points (from pickupPoints and route start points)
     allPointsToShow.forEach((pointId) => {
+      if (!isMapActive()) return;
       // Find the point in pickupPoints, or get location from route
       let point: PickupPoint | null = pickupPoints.find(p => p.id === pointId) || null;
       let pointLocation: { lon: number; lat: number } | null = null;
@@ -549,6 +588,20 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
       uniqueVehicleRoutes.forEach(({ route, index: originalIndex }) => {
         const vehicleRoute = route.route_data?.route || [];
         const coordinates: number[][] = [];
+        const orderedStopIds = getOrderedStopIds(originalIndex, vehicleRoute);
+        const MapConstructor = globalThis.Map || window.Map;
+        const stopLocationMap = new MapConstructor<string, { lon: number; lat: number }>();
+        vehicleRoute.forEach((routeStop: any) => {
+          const stopId = routeStop.stop?.id;
+          if (!stopId || stopId.includes("-end")) return;
+          const originalPointId = extractOriginalPointId(stopId);
+          if (routeStop.stop?.location?.lon && routeStop.stop?.location?.lat) {
+            stopLocationMap.set(originalPointId, {
+              lon: Number(routeStop.stop.location.lon),
+              lat: Number(routeStop.stop.location.lat),
+            });
+          }
+        });
         
         // Find the vehicle for this route to get its start_location
         const vehicleForRoute = vehicles.find((v: any) => {
@@ -600,12 +653,15 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
           }
         }
         
-        vehicleRoute.forEach((routeStop: any) => {
-          if (routeStop.stop?.location) {
-            coordinates.push([
-              routeStop.stop.location.lon,
-              routeStop.stop.location.lat,
-            ]);
+        orderedStopIds.forEach((stopId) => {
+          const pickupPoint = pickupPoints.find(p => p.id === stopId || p.stop_id === stopId);
+          if (pickupPoint) {
+            coordinates.push([pickupPoint.longitude, pickupPoint.latitude]);
+            return;
+          }
+          const location = stopLocationMap.get(stopId);
+          if (location) {
+            coordinates.push([location.lon, location.lat]);
           }
         });
         
@@ -642,6 +698,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
       // Use async function to handle API calls
       (async () => {
         await Promise.all(vehicleRoutes.map(async ({ coordinates, originalIndex }, vehicleIndex) => {
+        if (!isMapActive()) return;
         const sourceId = `route-${originalIndex}`;
         const layerId = `route-${originalIndex}`;
         const routeColor = routeColors[originalIndex % routeColors.length]; // Cycle through colors
@@ -755,6 +812,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
                 console.log(`Successfully processed Mapbox route for vehicle ${originalIndex}, geometry has ${cleanedCoords.length} valid coordinates`);
                 
                 // Add or update route line with actual street geometry
+                if (!isMapActive()) return;
                 if (map.current!.getSource(sourceId)) {
                   (map.current!.getSource(sourceId) as mapboxgl.GeoJSONSource).setData({
                     type: "Feature",
@@ -762,6 +820,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
                     geometry: cleanedGeometry,
                   });
                 } else {
+                  if (!isMapActive()) return;
                   map.current!.addSource(sourceId, {
                     type: "geojson",
                     data: {
@@ -802,6 +861,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
             return; // Skip this route if we don't have enough valid coordinates
           }
           
+          if (!isMapActive()) return;
           if (map.current!.getSource(sourceId)) {
             (map.current!.getSource(sourceId) as mapboxgl.GeoJSONSource).setData({
               type: "Feature",
@@ -812,6 +872,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
               },
             });
           } else {
+            if (!isMapActive()) return;
             map.current!.addSource(sourceId, {
               type: "geojson",
               data: {
@@ -850,6 +911,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
             return; // Skip this route if we don't have enough valid coordinates
           }
           
+          if (!isMapActive()) return;
           if (map.current!.getSource(sourceId)) {
             (map.current!.getSource(sourceId) as mapboxgl.GeoJSONSource).setData({
               type: "Feature",
@@ -860,6 +922,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
               },
             });
           } else {
+            if (!isMapActive()) return;
             map.current!.addSource(sourceId, {
               type: "geojson",
               data: {
@@ -897,7 +960,7 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
     }
 
     // Fit map to show all points or routes (only if no point is focused and no route is selected)
-    if (!focusedPoint && (selectedRouteIndex === null || selectedRouteIndex === undefined)) {
+    if (!focusedPoint && (selectedRouteIndex === null || selectedRouteIndex === undefined) && isMapActive()) {
       const bounds = new mapboxgl.LngLatBounds();
       let hasBounds = false;
       
@@ -931,7 +994,10 @@ const Map = ({ pickupPoints, routes, vehicles = [], visibleRoutes, onRouteVisibi
       }
     }
     // NOTE: visibleRoutes and selectedRouteIndex are intentionally NOT in dependencies - we only update visibility/zoom via separate useEffects below
-  }, [pickupPoints, routes, mapLoaded, focusedPoint, vehicleStartLocation, vehicleEndLocation, selectedRouteIndex, vehicles]);
+    return () => {
+      cancelled = true;
+    };
+  }, [pickupPoints, routes, mapLoaded, focusedPoint, vehicleStartLocation, vehicleEndLocation, selectedRouteIndex, vehicles, routeStopOrderOverrides]);
 
   // Update route visibility when visibleRoutes changes (separate from route drawing to avoid redrawing)
   useEffect(() => {
