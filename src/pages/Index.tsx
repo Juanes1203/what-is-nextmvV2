@@ -4034,12 +4034,17 @@ ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1;
           return {
             id: `temp-${filteredIndex}-${Date.now()}`,
             vehicle_id: originalVehicle?.id || null,
+            vehicle_label: originalVehicle?.name || vehicle.id || `Ruta ${filteredIndex + 1}`,
             route_data: vehicle,
             total_distance: vehicle.route_travel_distance || 0,
             total_duration: vehicle.route_travel_duration || vehicle.route_duration || 0,
             created_at: new Date().toISOString()
           };
-        });
+        })
+        .sort((a: any, b: any) => {
+          return String(a.vehicle_label).localeCompare(String(b.vehicle_label), "es", { numeric: true, sensitivity: "base" });
+        })
+        .map(({ vehicle_label, ...route }: any) => route);
 
       console.log(`Setting ${routesFromSolution.length} filtered routes from solution immediately (one per vehicle)`);
       setRoutes(routesFromSolution);
@@ -4432,6 +4437,15 @@ ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1;
             "#26bc30", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#84cc16",
           ];
           
+          const getRouteColor = (label: string) => {
+            const safeLabel = label || "route";
+            let hash = 0;
+            for (let i = 0; i < safeLabel.length; i++) {
+              hash = (hash * 31 + safeLabel.charCodeAt(i)) >>> 0;
+            }
+            return routeColors[hash % routeColors.length];
+          };
+          
           // Helper function to get vehicle object from route
           const getVehicleFromRoute = (routeIndex: number, route: any): Vehicle | undefined => {
             // First, try to match by vehicle_id from database
@@ -4495,6 +4509,12 @@ ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1;
             console.warn(`[getVehicleName] Using fallback for route ${routeIndex}. vehicle_id: ${route.vehicle_id}, route_data.id: ${route.route_data?.id}`);
             return `Vehículo ${routeIndex + 1}`;
           };
+
+          const sortedUniqueVehicleRoutes = [...uniqueVehicleRoutes].sort((a, b) => {
+            const nameA = getVehicleName(a.index, a.route);
+            const nameB = getVehicleName(b.index, b.route);
+            return nameA.localeCompare(nameB, "es", { numeric: true, sensitivity: "base" });
+          });
 
           // Calculate route count
           const validRoutes = routes.filter(route => {
@@ -4702,9 +4722,9 @@ ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1;
                       {selectedRouteIndex === null ? (
                         // Route List View
                         <div className="space-y-2 h-full overflow-y-auto px-3 pb-3">
-                        {uniqueVehicleRoutes.map(({ route, index }) => {
-                          const color = routeColors[index % routeColors.length];
+                        {sortedUniqueVehicleRoutes.map(({ route, index }) => {
                           const vehicleName = getVehicleName(index, route);
+                          const color = getRouteColor(vehicleName);
                           const vehicleRoute = route.route_data?.route || [];
                           
                           // Count actual stops (excluding start/end)
@@ -4776,8 +4796,8 @@ ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1;
                         if (!selectedRoute) return null;
                         
                         const { route, index } = selectedRoute;
-                        const color = routeColors[index % routeColors.length];
                         const vehicleName = getVehicleName(index, route);
+                        const color = getRouteColor(vehicleName);
                         const vehicleRoute = route.route_data?.route || [];
                         
                         // Extract original point ID helper

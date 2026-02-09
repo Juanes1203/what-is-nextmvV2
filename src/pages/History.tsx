@@ -102,8 +102,7 @@ const HistoryPage = () => {
       // Get distinct optimization_run_ids with their metadata
       const { data: routesData, error } = await supabase
         .from("routes")
-        .select("optimization_run_id, grupo, created_at, nextmv_run_ids")
-        .not("optimization_run_id", "is", null)
+        .select("*")
         .order("created_at", { ascending: false });
 
       if (error) {
@@ -112,6 +111,11 @@ const HistoryPage = () => {
       }
 
       if (!routesData || routesData.length === 0) {
+        setOptimizationRuns([]);
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(routesData[0], "optimization_run_id")) {
+        console.warn("optimization_run_id column not found in routes table");
         setOptimizationRuns([]);
         return;
       }
@@ -435,107 +439,35 @@ const HistoryPage = () => {
         throw new Error("Esta ejecución no tiene soluciones disponibles");
       }
       
-      // Clear old routes
-      await supabase
-        .from("routes")
-        .delete()
-        .gte("created_at", "1970-01-01");
-      
-      // Helper functions
-      const extractPersonIdFromStopId = (stopId: string): string | undefined => {
-        if (!stopId) return undefined;
-        const match = stopId.match(/__person_(.+)$/);
-        return match ? match[1] : undefined;
-      };
-
-      const extractOriginalPointId = (stopId: string): string => {
-        if (!stopId) return stopId;
-        const index = stopId.indexOf('__person_');
-        return index > -1 ? stopId.substring(0, index) : stopId;
-      };
-
-      const MapConstructor = globalThis.Map || window.Map;
-      const pointIdToPersonMap = new MapConstructor<string, string>();
-      pickupPoints.forEach((point) => {
-        if (point.person_id) {
-          pointIdToPersonMap.set(point.id, point.person_id);
-        }
-      });
-
-      // Insert new routes
-      const routeInserts = [];
       const solution = solutions[0];
       if (!solution || !solution.vehicles || solution.vehicles.length === 0) {
         throw new Error("La primera solución no tiene vehículos disponibles");
       }
-      
+
       const seenVehicles = new Set<string | null>();
-      
+      const nextRoutes = [];
+
       for (let vehicleIndex = 0; vehicleIndex < solution.vehicles.length; vehicleIndex++) {
         const vehicle = solution.vehicles[vehicleIndex];
         const originalVehicle = vehicles.find((v) => v.id === vehicle.id || `vehicle-${vehicles.indexOf(v)}` === vehicle.id);
         const vehicleIdentifier = originalVehicle?.id || vehicle.id || `vehicle-${vehicleIndex}`;
-        
+
         if (seenVehicles.has(vehicleIdentifier)) {
           continue;
         }
-        
+
         seenVehicles.add(vehicleIdentifier);
-        
-        // Extract grupo from the original vehicle
-        const vehicleGrupo = originalVehicle?.grupo || null;
-        
-        // Try to extract grupo from pickup points if not available from vehicle
-        let routeGrupo = vehicleGrupo;
-        if (!routeGrupo && vehicle.route) {
-          // Find the first stop that matches a pickup point and get its grupo
-          const extractOriginalPointId = (stopId: string): string => {
-            if (!stopId) return stopId;
-            const index = stopId.indexOf('__person_');
-            return index > -1 ? stopId.substring(0, index) : stopId;
-          };
-          
-          for (const routeStop of vehicle.route) {
-            const stopId = routeStop.stop?.id;
-            if (!stopId || stopId.includes("-start") || stopId.includes("-end")) continue;
-            
-            const originalPointId = extractOriginalPointId(stopId);
-            const point = pickupPoints.find(p => p.id === originalPointId);
-            if (point?.grupo) {
-              routeGrupo = point.grupo;
-              break; // Use the first grupo found
-            }
-          }
-        }
-        
-        const routeData = {
+
+        nextRoutes.push({
           vehicle_id: originalVehicle?.id || null,
           route_data: vehicle,
           total_distance: vehicle.route_travel_distance || 0,
           total_duration: vehicle.route_travel_duration || vehicle.route_duration || 0,
-          grupo: routeGrupo, // Include grupo from vehicle or pickup points
-          nextmv_run_ids: [runId], // Store this Nextmv run ID
-        };
-
-        routeInserts.push(supabase.from("routes").insert(routeData).select());
+        });
       }
 
-      await Promise.allSettled(routeInserts);
-      
-      // Reload routes from database
-      const { data: reloadedRoutesData, error: reloadedRoutesError } = await supabase
-        .from("routes")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(100);
-
-      if (reloadedRoutesError) {
-        console.error("Error loading routes:", reloadedRoutesError);
-      } else {
-        const loadedRoutes = reloadedRoutesData || [];
-        setRoutes(loadedRoutes);
-        setVisibleRoutes(new Set(loadedRoutes.map((_, index) => index)));
-      }
+      setRoutes(nextRoutes);
+      setVisibleRoutes(new Set(nextRoutes.map((_, index) => index)));
       
       toast({
         title: "Ejecución cargada",
@@ -635,6 +567,7 @@ const HistoryPage = () => {
   const extractPassengersFromRoute = (route: any): string[] => {
     const vehicleRoute = route.route_data?.route || [];
     const personIds = new Set<string>();
+    const isViewingHistorical = Boolean(selectedRunId || selectedOptimizationRunId);
     
     vehicleRoute.forEach((routeStop: any) => {
       const stopId = routeStop.stop?.id;
@@ -650,7 +583,17 @@ const HistoryPage = () => {
           }
         }
       }
-      
+    });
+
+    // For historical runs, prefer passengers encoded in stop IDs to avoid
+    // mixing with current pickup_points that may not match the run.
+    if (isViewingHistorical && personIds.size > 0) {
+      return Array.from(personIds);
+    }
+
+    vehicleRoute.forEach((routeStop: any) => {
+      const stopId = routeStop.stop?.id;
+      if (!stopId || stopId.includes("-start") || stopId.includes("-end")) return;
       const originalPointId = stopId.split('__person_')[0];
       const point = pickupPoints.find(p => p.id === originalPointId);
       if (point) {
@@ -665,6 +608,19 @@ const HistoryPage = () => {
   const getRouteLabel = (route: any, routeIndex: number) => {
     const vehicle = vehicles.find(v => v.id === route.vehicle_id);
     return vehicle?.name || `Ruta ${routeIndex + 1}`;
+  };
+
+  const routeColors = [
+    "#26bc30", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#84cc16",
+  ];
+
+  const getRouteColor = (label: string) => {
+    const safeLabel = label || "route";
+    let hash = 0;
+    for (let i = 0; i < safeLabel.length; i++) {
+      hash = (hash * 31 + safeLabel.charCodeAt(i)) >>> 0;
+    }
+    return routeColors[hash % routeColors.length];
   };
 
   const passengerOriginalRouteMap = useMemo(() => {
@@ -1567,10 +1523,8 @@ const HistoryPage = () => {
                         // Route List View
                         <div className="space-y-2 h-full overflow-y-auto px-3 pb-3">
                           {routes.map((route, index) => {
-                            const routeColors = [
-                              "#26bc30", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#84cc16",
-                            ];
-                            const color = routeColors[index % routeColors.length];
+                            const routeLabel = getRouteLabel(route, index);
+                            const color = getRouteColor(routeLabel);
                             const vehicleRoute = route.route_data?.route || [];
                             const actualStops = vehicleRoute.filter((routeStop: any) => {
                               const stopId = routeStop.stop?.id;
@@ -1607,8 +1561,8 @@ const HistoryPage = () => {
                                   />
                                   <div className="flex-1 min-w-0">
                                     <div className="flex items-center gap-2 flex-wrap">
-                                    <p className="font-semibold text-sm truncate">
-                                        {vehicle?.name || `Ruta ${index + 1}`}
+                                      <p className="font-semibold text-sm truncate">
+                                        {routeLabel}
                                       </p>
                                       {routeGrupo && (
                                         <span className="px-2 py-0.5 text-xs font-semibold text-purple-700 bg-purple-100 rounded-md border border-purple-300">
@@ -1642,10 +1596,8 @@ const HistoryPage = () => {
                           const selectedRoute = routes[selectedRouteIndex];
                           if (!selectedRoute) return null;
                           
-                          const routeColors = [
-                            "#26bc30", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#06b6d4", "#84cc16",
-                          ];
-                          const color = routeColors[selectedRouteIndex % routeColors.length];
+                          const routeLabel = getRouteLabel(selectedRoute, selectedRouteIndex);
+                          const color = getRouteColor(routeLabel);
                           const vehicleName = vehicles.find(v => v.id === selectedRoute.vehicle_id)?.name || `Ruta ${selectedRouteIndex + 1}`;
                           const vehicleRoute = selectedRoute.route_data?.route || [];
                           
